@@ -37,8 +37,18 @@ export interface MessageRequest {
   model: string;
   max_tokens: number;
   messages: Array<{ role: "user" | "assistant"; content: string }>;
+  stream?: boolean;
 }
 
+export interface ClientRequestOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  idempotencyKey?: string;
+  headers?: Record<string, string>;
+}
+
+export type StreamResponse = StreamEvent[] | AsyncIterable<StreamEvent>;
+
 export interface MockableMessagesClient<T = unknown> {
-  create(request: MessageRequest): Promise<T>;
+  create(request: MessageRequest, options?: ClientRequestOptions): Promise<T>;
 }

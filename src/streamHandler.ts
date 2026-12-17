@@ -1,4 +1,20 @@
-import type { StopOutcome, StopReason, StreamEvent } from "./types";
+import {
+  buildAuthHeaders,
+  loadConfig,
+  toSafeConfig,
+  type EnvSource,
+  type HandlerConfig,
+  type SafeHandlerConfig,
+} from "./config";
+import { executeWithRetry, type RetryAttemptInfo } from "./retry";
+import type {
+  MessageRequest,
+  MockableMessagesClient,
+  StopOutcome,
+  StopReason,
+  StreamEvent,
+  StreamResponse,
+} from "./types";
 
 const KNOWN_STOP_REASONS: StopReason[] = [
   "end_turn",
@@ -111,6 +127,150 @@ export function processRecordedStream(events: StreamEvent[]): ProcessedStream {
     toolInputJson,
     parsedToolInputs,
     usage,
+  };
+}
+
+export interface HandlerRequest {
+  messages: MessageRequest["messages"];
+  model?: string;
+  max_tokens?: number;
+  stream?: boolean;
+}
+
+export interface HandlerOptions {
+  config?: Partial<HandlerConfig>;
+  env?: EnvSource;
+  timeoutMs?: number;
+  totalTimeoutMs?: number;
+  maxRetries?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  idempotencyKey?: string;
+  generateIdempotencyKey?: () => string;
+  signal?: AbortSignal;
+  headers?: Record<string, string>;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  shouldRetry?: (error: unknown) => boolean;
+  onRetry?: (info: RetryAttemptInfo) => void;
+}
+
+export interface HandledStreamResult extends ProcessedStream {
+  model: string;
+  idempotencyKey: string;
+  attempts: number;
+  safeConfig: SafeHandlerConfig;
+}
+
+/** Collect either a recorded event array or an async stream of events into an array. */
+export async function collectStreamEvents(
+  response: StreamResponse,
+  signal?: AbortSignal,
+): Promise<StreamEvent[]> {
+  if (Array.isArray(response)) {
+    return response;
+  }
+
+  const events: StreamEvent[] = [];
+  for await (const event of response) {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error("Stream collection aborted.");
+    }
+    events.push(event);
+  }
+  return events;
+}
+
+function resolveHandlerConfig(options: HandlerOptions): HandlerConfig {
+  return loadConfig(options.env, {
+    ...options.config,
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.totalTimeoutMs !== undefined ? { totalTimeoutMs: options.totalTimeoutMs } : {}),
+    ...(options.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
+    ...(options.baseDelayMs !== undefined ? { baseDelayMs: options.baseDelayMs } : {}),
+    ...(options.maxDelayMs !== undefined ? { maxDelayMs: options.maxDelayMs } : {}),
+  });
+}
+
+/**
+ * Execute a Claude streaming message request with validated config/secrets,
+ * per-attempt/total timeouts, and idempotent retries, then process the events.
+ */
+export async function handleMessageStream(
+  client: MockableMessagesClient<StreamResponse>,
+  request: HandlerRequest,
+  options: HandlerOptions = {},
+): Promise<HandledStreamResult> {
+  const config = resolveHandlerConfig(options);
+  const fullRequest: MessageRequest = {
+    model: request.model ?? config.model,
+    max_tokens: request.max_tokens ?? config.maxTokens,
+    messages: request.messages,
+    stream: request.stream ?? true,
+  };
+  const headers = buildAuthHeaders(config, options.headers);
+
+  const execution = await executeWithRetry(
+    async (requestOptions) => {
+      const response = await client.create(fullRequest, requestOptions);
+      return collectStreamEvents(response, requestOptions.signal);
+    },
+    {
+      maxRetries: config.maxRetries,
+      baseDelayMs: config.baseDelayMs,
+      maxDelayMs: config.maxDelayMs,
+      timeoutMs: config.timeoutMs,
+      totalTimeoutMs: config.totalTimeoutMs,
+      signal: options.signal,
+      idempotencyKey: options.idempotencyKey,
+      generateIdempotencyKey: options.generateIdempotencyKey,
+      headers,
+      secretsToRedact: [config.apiKey],
+      sleep: options.sleep,
+      now: options.now,
+      shouldRetry: options.shouldRetry,
+      onRetry: options.onRetry,
+    },
+  );
+
+  const processed = processRecordedStream(execution.value);
+  return {
+    ...processed,
+    model: fullRequest.model,
+    idempotencyKey: execution.idempotencyKey,
+    attempts: execution.attempts,
+    safeConfig: toSafeConfig(config),
+  };
+}
+
+/** Create a reusable stream handler bound to validated default configuration. */
+export function createStreamHandler(defaultOptions: HandlerOptions = {}) {
+  const validatedDefaultConfig = resolveHandlerConfig(defaultOptions);
+
+  return {
+    getSafeConfig(): SafeHandlerConfig {
+      return toSafeConfig(validatedDefaultConfig);
+    },
+    handle(
+      client: MockableMessagesClient<StreamResponse>,
+      request: HandlerRequest,
+      overrides: HandlerOptions = {},
+    ): Promise<HandledStreamResult> {
+      return handleMessageStream(client, request, {
+        ...defaultOptions,
+        ...overrides,
+        config: {
+          ...validatedDefaultConfig,
+          ...overrides.config,
+        },
+        headers: {
+          ...defaultOptions.headers,
+          ...overrides.headers,
+        },
+      });
+    },
   };
 }
 
